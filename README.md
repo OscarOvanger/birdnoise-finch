@@ -1,89 +1,134 @@
-# **FINCH**: Adaptive Evidence Weighting for Audio-Spatiotemporal Fusion
+# FINCH: Adaptive Evidence Weighting for Audio-Spatiotemporal Fusion
 
 [![arXiv](https://img.shields.io/badge/arXiv-2602.03817-b31b1b.svg)](https://arxiv.org/abs/2602.03817)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Workflow](https://img.shields.io/badge/workflow-uv%20%2B%20PyTorch-4B8BBE)
 
-Official implementation of **FINCH**, a framework for bioacoustic species identification that fuses audio classification with spatiotemporal priors from [eBird](https://ebird.org/) abundance data. We pair a frozen [NatureLM-audio](https://github.com/david-tedjopurnomo/NatureLM-audio) encoder with learned gating networks that adaptively weight audio evidence against space-time context.
+Official implementation of **FINCH**, a framework for bioacoustic species identification that fuses audio evidence with spatiotemporal priors from [eBird](https://ebird.org/). The model uses a frozen NatureLM-style audio encoder and learns how much weight to give the audio stream versus the prior at each example.
 
-## Installation
+```mermaid
+flowchart LR
+    A["Audio clip"] --> B["Audio encoder"]
+    C["Location and date"] --> D["eBird prior"]
+    B --> E["Adaptive fusion gate"]
+    D --> E
+    E --> F["Posterior species ranking"]
+```
 
-You'll need Python 3.10+, [uv](https://docs.astral.sh/uv/), a [HuggingFace](https://huggingface.co/) account with access to [Meta Llama 3.1 8B Instruct](https://huggingface.co/meta-llama/Meta-Llama-3.1-8B-Instruct) (required by NatureLM-audio), and a CUDA GPU (recommended).
+## Quickstart
+
+You will need:
+
+- Python 3.10+
+- [uv](https://docs.astral.sh/uv/)
+- a CUDA-capable GPU for practical training
+- BirdCLEF-style audio data
+- HuggingFace access for the NatureLM dependency stack if you use the full audio encoder path
 
 ```bash
-# Install dependencies
-uv sync
+uv sync --no-install-project
 
-# NatureLM-audio dependencies
 cd NatureLM-audio
 uv pip install -r requirements.txt
 cd ..
 
-# HuggingFace login
 huggingface-cli login
 ```
 
-You also need the BirdCLEF training data from [Kaggle](https://www.kaggle.com/c/birdclef-2021/data), organized as:
+## Data Layout
 
-```
+Expected directory structure:
+
+```text
 Data/
- cbi/
-  train.csv          # must have: species, ebird_code, filename, latitude, longitude, date
-  train_audio/
-    abythr1/
-      XC123456.mp3
-    amerob/
-      ...
+  cbi/
+    train.csv
+    train_audio/
+      abythr1/
+        XC123456.mp3
+      amerob/
+        ...
 ```
 
-The precomputed eBird prior cache (`Data/cbi/priors_cache_temp_1766584745.h5`) is already included -- no need to download eBird TIF files.
+`train.csv` should include at least:
+
+- `species`
+- `ebird_code`
+- `filename`
+- `latitude`
+- `longitude`
+- `date`
+
+The precomputed prior cache at `Data/cbi/priors_cache_temp_1766584745.h5` is already included, so you do not need to download raw eBird raster tiles for the default workflow.
 
 ## Training
 
-Training is split into two stages, both via `Scripts/train_weighted_fusion.py`.
+Training uses `Scripts/train_weighted_fusion.py` in two stages.
 
-**Stage A** learns a single scalar weight `w` for fusing audio logits with the spatiotemporal prior (the NatureLM encoder stays frozen):
+### Stage A
+
+Learns a global scalar fusion weight:
 
 ```bash
 cd Scripts
 
 uv run python train_weighted_fusion.py \
-    --stage A \
-    --data_dir ../Data/cbi \
-    --priors_cache ../Data/cbi/priors_cache_temp_1766584745.h5 \
-    --save_dir ../checkpoints_fusion_stage_a \
-    --epochs 30 --batch_size 64 --lr 0.001 \
-    --weight_decay 0.01 --warmup_ratio 0.1 --val_split 0.1 \
-    --pooling mean --device cuda --num_workers 4
+  --stage A \
+  --data_dir ../Data/cbi \
+  --priors_cache ../Data/cbi/priors_cache_temp_1766584745.h5 \
+  --save_dir ../checkpoints_fusion_stage_a \
+  --epochs 30 \
+  --batch_size 64 \
+  --lr 0.001 \
+  --weight_decay 0.01 \
+  --warmup_ratio 0.1 \
+  --val_split 0.1 \
+  --pooling mean \
+  --device cuda \
+  --num_workers 4
 ```
 
-**Stage B** replaces the scalar weight with a gating network `w(a, x, t)` that adapts the fusion weight based on audio confidence, prior confidence, location, and time:
+### Stage B
+
+Replaces the scalar weight with a learned gate:
 
 ```bash
 uv run python train_weighted_fusion.py \
-    --stage B \
-    --data_dir ../Data/cbi \
-    --priors_cache ../Data/cbi/priors_cache_temp_1766584745.h5 \
-    --save_dir ../checkpoints_fusion \
-    --epochs 30 --batch_size 96 --lr 0.001 \
-    --weight_decay 0.01 --warmup_ratio 0.1 --val_split 0.1 \
-    --pooling mean --w_max 2.0 --gate_hidden_dim 64 \
-    --device cuda --num_workers 4
+  --stage B \
+  --data_dir ../Data/cbi \
+  --priors_cache ../Data/cbi/priors_cache_temp_1766584745.h5 \
+  --save_dir ../checkpoints_fusion \
+  --epochs 30 \
+  --batch_size 96 \
+  --lr 0.001 \
+  --weight_decay 0.01 \
+  --warmup_ratio 0.1 \
+  --val_split 0.1 \
+  --pooling mean \
+  --w_max 2.0 \
+  --gate_hidden_dim 64 \
+  --device cuda \
+  --num_workers 4
 ```
 
-To warm-start Stage B from a Stage A checkpoint, add `--resume ../checkpoints_fusion_stage_a/checkpoint_epoch30.pth`. Checkpoints are saved every 5 epochs; the best model (by val loss) is saved as `best_model.pth`.
+To warm-start Stage B from Stage A, add:
+
+```bash
+--resume ../checkpoints_fusion_stage_a/checkpoint_epoch30.pth
+```
 
 ## Evaluation
-
-`Scripts/evaluate_models_fast.py` benchmarks prior-only, audio-only (likelihood), and posterior configurations, reporting Probe accuracy, cmAP, R-AUC, and NMI. The encoder is loaded once and features are cached, so evaluating multiple checkpoints is fast.
 
 ```bash
 cd Scripts
 
 uv run python evaluate_models_fast.py \
-    --data_dir ../Data/cbi \
-    --priors_cache ../Data/cbi/priors_cache_temp_1766584745.h5 \
-    --checkpoints ../checkpoints_fusion_stage_a/best_model.pth \
-                  ../checkpoints_fusion/best_model.pth \
-    --batch_size 64 --device cuda --num_workers 4
+  --data_dir ../Data/cbi \
+  --priors_cache ../Data/cbi/priors_cache_temp_1766584745.h5 \
+  --checkpoints ../checkpoints_fusion_stage_a/best_model.pth ../checkpoints_fusion/best_model.pth \
+  --batch_size 64 \
+  --device cuda \
+  --num_workers 4
 ```
 
 Or use the wrapper script:
@@ -92,25 +137,31 @@ Or use the wrapper script:
 bash Scripts/eval_cbi.sh
 ```
 
-Results are printed as a summary table and saved to `eval_results.pth`.
+## Repository Layout
 
-## Notes
+- `Models/`: fusion models and prior-gating modules.
+- `Scripts/train_weighted_fusion.py`: main training entry point.
+- `Scripts/evaluate_models_fast.py`: evaluation and benchmarking.
+- `Scripts/eBirdPrior.py`: eBird prior utilities.
+- `pyproject.toml`: dependency management via `uv`.
 
-- **Prior cache**: the included `.h5` file has precomputed priors for every training sample. You never need to run `precompute_priors.py` or download eBird TIF rasters.
-- **Data split**: 90/10 train/val by default (`--val_split 0.1`). Evaluation runs on the val set.
-- **Reproducibility**: seed defaults to 42.
-- **Logging**: training logs to [W&B](https://wandb.ai/) by default; pass `--no_wandb` to disable.
-- **OOM**: lower `--batch_size` (try 32 or 16) if you hit memory limits.
+## Reproducibility Notes
+
+- Default seed is `42`.
+- W&B logging is enabled by default; pass `--no_wandb` if needed.
+- Evaluation uses the validation split produced by `--val_split`.
+- If you hit GPU memory limits, reduce `--batch_size`.
+- Use `uv sync --no-install-project` because this repository is organized as a research codebase rather than a polished Python package.
 
 ## Citation
 
 ```bibtex
 @article{ovanger2026adaptive,
-    title   = {Adaptive Evidence Weighting for Audio-Spatiotemporal Fusion},
-    author  = {Oscar Ovanger and Levi Harris and Timothy H. Keitt},
-    journal = {arXiv preprint arXiv:2602.03817},
-    year    = {2026},
-    url     = {https://arxiv.org/abs/2602.03817}
+  title   = {Adaptive Evidence Weighting for Audio-Spatiotemporal Fusion},
+  author  = {Oscar Ovanger and Levi Harris and Timothy H. Keitt},
+  journal = {arXiv preprint arXiv:2602.03817},
+  year    = {2026},
+  url     = {https://arxiv.org/abs/2602.03817}
 }
 ```
 
